@@ -96,6 +96,20 @@
             <div id="fileList" class="mt-2"></div>
           </div>
 
+          <div class="mb-4">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" value="false"
+                     name="file_to_readydoc" id="fileToReadydoc">
+              <label class="form-check-label" for="fileToReadydoc">
+                <strong>Don't file to ReadyDoc</strong> (check only)
+              </label>
+              <div class="form-text">
+                Leave this unchecked to file results, as today. Check it to run every check
+                without writing a version, results, notes, or a status change to ReadyDoc.
+              </div>
+            </div>
+          </div>
+
           <button type="submit" class="btn btn-secondary px-5 py-2" id="submitBtn">
             <i class="bi bi-play-circle me-2"></i>Run Brand Proof
           </button>

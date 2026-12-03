@@ -53,6 +53,9 @@
           </td>
           <td>
             <code class="small">{{ job.id }}</code>
+            {% if job.get('file_to_readydoc', true) == false %}
+            <div class="small text-secondary">Not filed to ReadyDoc (check only)</div>
+            {% endif %}
           </td>
           <td>
             <div style="max-width:320px">
