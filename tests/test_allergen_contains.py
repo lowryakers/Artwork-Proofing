@@ -56,6 +56,16 @@ def _run():
     out = pe._check_contains_vs_approved('Milk, Wheat', APPROVED)
     check('a complete Contains line raises nothing', out == [])
 
+    # Full-page vision invented Wheat on the buttermilk pouch (CI 47187434377).
+    # The crop of the panel is the read of that line; it wins when it returns one.
+    stmt, src = pe._settle_contains_statement('MILK, WHEAT', 'Milk')
+    check('a crop read of "Milk" replaces a full-page "MILK, WHEAT"',
+          stmt == 'Milk' and src == 'crop')
+    stmt, src = pe._settle_contains_statement('Milk', None)
+    check('no crop read keeps the full-page statement', stmt == 'Milk' and src == 'vision')
+    stmt, src = pe._settle_contains_statement(None, None)
+    check('no read at all stays empty', stmt is None and src is None)
+
     # Coconut: not a tree nut (FDA food allergen Q&A, 5th ed., 2025), and
     # "Coconut Milk Powder" is not dairy. Every beef bottle carries it with no
     # Contains line, correctly.

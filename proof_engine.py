@@ -2228,6 +2228,24 @@ def _read_near_panel(img_path: str, bbox, prompt: str, accept, max_tokens: int =
         return None
 
 
+def _settle_contains_statement(full_page, crop):
+    """Which Contains line to trust.
+
+    The full-page pass both misses this line (run 37975487968, the buttermilk
+    pouch) and invents allergens on it (CI 47187434377 and 47185969092: the
+    same pouch's line is "Milk", the ingredient statement has no wheat, and
+    the full-page read added Wheat). The crop of the panel is the reader for
+    that line. Use it when it returns a statement; otherwise keep the
+    full-page text.
+    Returns (statement or None, source 'crop'/'vision'/None).
+    """
+    if crop:
+        return crop, 'crop'
+    if full_page:
+        return full_page, 'vision'
+    return None, None
+
+
 def _read_contains_crop(img_path: str, bbox):
     """The FALCPA "Contains:" line, re-read from a crop around the Nutrition
     Facts panel. The full-page vision pass misses it on small, upside-down back
@@ -2728,12 +2746,19 @@ def _proof_single(pdf_path: str, gtin_rows: list, work_dir: str,
         vision_nutrition['front_callout'] = {
             r['field']: r['value'] for r in map(_parse_ring, _front_read.get('rings') or [])
             if r['kind'] == 'nutrient'}
-        # No Contains line from the full-page pass, and an approved record that
-        # declares allergens to check it against: re-read it from a crop.
-        if not (vision_allergens or {}).get('contains_statement') and _approved_allergens(_approved_panel):
-            _cs = _read_contains_crop(img_path, vision_nfp_bbox)
-            if _cs:
-                vision_allergens = dict(vision_allergens or {}, contains_statement=_cs, contains_source='crop')
+        # The Contains line is read from a crop of the panel whenever that
+        # crop returns one. The full-page pass is only the fallback: it misses
+        # the line on this pouch and, on other runs of the same file, adds
+        # Wheat to a line that says Milk.
+        _page_cs = (vision_allergens or {}).get('contains_statement')
+        if vision_nfp_bbox and (_page_cs or _approved_allergens(_approved_panel)):
+            _crop_cs = _read_contains_crop(img_path, vision_nfp_bbox)
+            _cs, _cs_src = _settle_contains_statement(_page_cs, _crop_cs)
+            if _cs and _cs_src == 'crop':
+                vision_allergens = dict(vision_allergens or {}, contains_statement=_cs,
+                                        contains_source='crop')
+                if _page_cs and _page_cs.strip().lower() != _cs.strip().lower():
+                    print(f'[contains] {fname} full-page {_page_cs!r} replaced by crop {_cs!r}')
         _vision_diag = 'vision: {} | front={} nfp={} allergens={} eyemark={} panel={} bbox={} nfp_crop={}'.format(
             _vision.get('status', '?'),
             _vision.get('front_callout', {}),
