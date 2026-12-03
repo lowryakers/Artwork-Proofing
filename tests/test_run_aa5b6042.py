@@ -152,16 +152,27 @@ def _run():
     pe._flag_allergen_consistency(rs)
     w = {r['filename']: [i['message'] for i in r['checks'].get('fda', {}).get('issues', [])
                          if i['severity'] == 'warning'] for r in rs}
-    check('same ingredient, declared differently across the run -> a WARNING on each side, naming '
-          'both files and the ingredient',
-          len(w['Coconut_Cream_.pdf']) == 1 and 'beef_toffee.pdf' in w['Coconut_Cream_.pdf'][0]
-          and 'beef_vanilla.pdf' in w['Coconut_Cream_.pdf'][0]
-          and 'Coconut Milk Powder' in w['Coconut_Cream_.pdf'][0]
-          and len(w['beef_toffee.pdf']) == 1 and 'Coconut_Cream_.pdf' in w['beef_toffee.pdf'][0])
+    # Lowry, 12/3/2026: coconut milk powder is not a tree nut, so it must not
+    # be the ingredient a cross-file Tree Nuts warning names.
+    check('coconut milk powder is not flagged when one file declares Tree Nuts and another does not',
+          not any('Coconut Milk Powder' in m or 'coconut' in m.lower()
+                  for msgs in w.values() for m in msgs))
     check('...and not on every other shared ingredient (Natural Flavors, Guar Gum)',
           not any('Natural Flavors' in m or 'Guar Gum' in m for v in w.values() for m in v))
     check('...two beef files that agree say nothing about each other',
           not any('beef_vanilla.pdf' in m for m in w['beef_toffee.pdf']))
+    rs = [_res('almond.pdf', 'Almond Flour, Sugar, Salt, Guar Gum', 'Tree Nuts'),
+          _res('plain.pdf', 'Almond Flour, Sugar, Salt, Guar Gum', None)]
+    pe._flag_allergen_consistency(rs)
+    check('a real tree nut (almond) declared on one file and not the other still warns',
+          any('Almond Flour' in i['message'] and 'Tree Nuts' in i['message']
+              for i in rs[1]['checks']['fda']['issues']))
+    rs = [_res('cashew.pdf', 'Cashew Butter, Sugar, Salt, Guar Gum', None),
+          _res('other.pdf', 'Cashew Butter, Sugar, Salt, Guar Gum', 'Tree Nuts')]
+    pe._flag_allergen_consistency(rs)
+    check('cashew still flags the same way',
+          any('Cashew Butter' in i['message'] and 'Tree Nuts' in i['message']
+              for i in rs[0]['checks']['fda']['issues']))
     rs = [_res('a.pdf', 'Whey Protein (Milk), Sugar, Salt', 'Milk'), _res('b.pdf', 'Whey Protein (Milk), Sugar, Cocoa', None)]
     pe._flag_allergen_consistency(rs)
     check('an allergen-mapped ingredient declared in one file and not the other -> WARNING',

@@ -56,7 +56,8 @@ def _run():
     out = pe._check_contains_vs_approved('Milk, Wheat', APPROVED)
     check('a complete Contains line raises nothing', out == [])
 
-    # Full-page vision invented Wheat on the buttermilk pouch (CI 47187434377).
+    # Full-page vision invented Wheat on the buttermilk pouch
+    # (CI 47187434377 and 47185969092).
     # The crop of the panel is the read of that line; it wins when it returns one.
     stmt, src = pe._settle_contains_statement('MILK, WHEAT', 'Milk')
     check('a crop read of "Milk" replaces a full-page "MILK, WHEAT"',
@@ -66,9 +67,10 @@ def _run():
     stmt, src = pe._settle_contains_statement(None, None)
     check('no read at all stays empty', stmt is None and src is None)
 
-    # Coconut: not a tree nut (FDA food allergen Q&A, 5th ed., 2025), and
-    # "Coconut Milk Powder" is not dairy. Every beef bottle carries it with no
-    # Contains line, correctly.
+    # Coconut is not a tree nut and not an allergen (FDA food allergen
+    # guidance, Jan 2025; Lowry, 12/3/2026). A label that lists it and prints
+    # no Contains line must not raise an allergen warning. Real tree nuts still
+    # do.
     beef = ('ingredients: grass fed beef protein isolate, coconut milk powder, bovine collagen '
             'peptides, natural flavors, cinnamon powder, contains less than 2% of: himalayan '
             'pink salt, stevia leaf extract (reb a & reb m), guar gum\n'
@@ -81,8 +83,17 @@ def _run():
             'boosting glycemic balance or simply elevating everyday wellness prodough beef '
             'protein delivers all natural ingredients supports digestion mixes instantly\n')
     out = pe._check_fda(beef, 'PD_beef_bottle_cinnamon_sugar.pdf')
-    check('coconut milk powder raises no allergen finding (not a tree nut, not milk)',
-          not any(re.search(r'allergen|tree nut|\bmilk\b', i['message'].lower()) for i in out['issues']))
+    check('a label with coconut milk powder and no Contains line raises no allergen warning',
+          not any(i['severity'] in ('warning', 'critical', 'review')
+                  and re.search(r'allergen|tree nut|contains:', i['message'].lower())
+                  for i in out['issues']))
+    out_oil = pe._check_fda(beef.replace('coconut milk powder', 'coconut oil'),
+                            'PD_beef_bottle_cinnamon_sugar.pdf')
+    check('coconut oil with no Contains line raises no allergen warning either',
+          not any(i['severity'] in ('warning', 'critical', 'review')
+                  and re.search(r'allergen|tree nut|contains:', i['message'].lower())
+                  for i in out_oil['issues'])
+          and pe._ingredient_allergens(['coconut oil', 'coconut milk powder', 'coconut']) == {})
     out = pe._check_fda(beef.replace('coconut milk powder', 'nonfat dry milk'),
                         'PD_beef_bottle_cinnamon_sugar.pdf')
     check('...while a dairy milk on the same label still reads as milk, quoting the ingredient',
@@ -90,6 +101,9 @@ def _run():
     out = pe._check_fda(beef.replace('coconut milk powder', 'almond flour'), 'PD_beef_bottle_cinnamon_sugar.pdf')
     check('an undeclared almond is flagged (product type comes from the filename, not the label)',
           any('(tree nut)' in i['message'] for i in out['issues']))
+    out = pe._check_fda(beef.replace('coconut milk powder', 'cashew butter'), 'PD_beef_bottle_cinnamon_sugar.pdf')
+    check('an undeclared cashew is flagged too',
+          any('(tree nut)' in i['message'] and 'cashew' in i['message'].lower() for i in out['issues']))
     out = pe._check_fda(beef + 'directions step 1 add water or milk to dotted line (7oz).\n'
                         'made in a facility that also processes milk, egg, wheat and peanuts.\n',
                         'PD_beef_bottle_cinnamon_sugar.pdf')
@@ -123,7 +137,15 @@ def _run():
           not any(i['severity'] == 'critical' for i in out['issues'])
           and any('Ingredient statement not located' in n for n in out['notes']))
     check('a Contains line naming only coconut no longer satisfies a tree-nut declaration',
-          pe._canonical_allergen('coconut') != 'tree nut')
+          pe._canonical_allergen('coconut') != 'tree nut'
+          and pe._canonical_allergen('coconut oil') != 'tree nut'
+          and pe._canonical_allergen('coconut milk powder') != 'tree nut')
+    check('coconut, coconut milk powder, and coconut oil are not allergen names; almond is',
+          pe._is_coconut_not_allergen('coconut')
+          and pe._is_coconut_not_allergen('coconut milk powder')
+          and pe._is_coconut_not_allergen('coconut oil')
+          and not pe._is_coconut_not_allergen('almond')
+          and not pe._is_coconut_not_allergen('cashew'))
 
     # SUSPECT downgrade: a doubted number elsewhere on the file softens
     # value-comparison criticals, never an allergen finding — pinned by issue

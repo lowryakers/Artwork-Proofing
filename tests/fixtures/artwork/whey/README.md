@@ -15,8 +15,9 @@ reports each file as an un-pulled pointer and skips this set (loudly).
   the item reference is the SKU that GTIN resolves to. Expected: zero CRITICAL and
   zero WARNING with spot colour and trim disabled — except where a file lists
   `expected_warnings` (hand-verified on the artwork at 300–600 dpi):
-  - Coconut Cream prints `Contains: Milk, Tree Nuts` with no tree-nut source
-    (coconut is not a tree nut, FDA 2025).
+  - Coconut Cream prints `Contains: Milk, Tree Nuts` with no tree-nut source.
+    Coconut is not a tree nut (FDA food allergen guidance, Jan 2025; Lowry,
+    12/3/2026) and is not itself the finding — the Contains line is.
   - 21 files carry ingredient-statement spacing defects — `SteviaLeaf` (10),
     `GuarGum`, `NaturalFlavors`, `CocoaPowder`, `Cinnamon,Stevia`, `Salt,Stevia`,
     `Powder,Himalayan`, `Acid,Stevia`, `Cinnamon,Cocoa`, `DU,Lactase`, `A&`,
