@@ -983,7 +983,12 @@ def _claude_vision_ocr(img_path: str) -> dict:
             '"may contain", "may also contain", or "manufactured/produced in a facility that also '
             'processes ..." cross-contact advisory — those are NOT ingredient allergens. Do NOT '
             'list allergens defensively or to be safe: a plant / pea / rice protein with no dairy, '
-            'egg, soy, wheat, peanut, or tree-nut ingredient must return an EMPTY list.\n'
+            'egg, soy, wheat, peanut, or tree-nut ingredient must return an EMPTY list. '
+            'Coconut is not a tree nut and is not an allergen (FDA food allergen guidance, '
+            'Jan 2025; Lowry, 12/3/2026): coconut, coconut milk, coconut milk powder, and '
+            'coconut oil must not be listed, and must not make you report tree nut or require '
+            'a Contains line. Almond, cashew, walnut, pecan, hazelnut, pistachio, macadamia, '
+            'and the other real tree nuts still count.\n'
             'eyemark = a small SOLID-FILLED square or rectangle (the photo-eye registration '
             'mark) printed near a CORNER or EDGE of the package, separate from the barcode and '
             'from any text/logo. It is usually solid black or solid white. Report whether one is '
@@ -1077,7 +1082,10 @@ def _parse_vision_json(txt: str) -> dict:
                 out['contains_statement'] = cs.strip()
             det = a.get('detected')
             if isinstance(det, list):
-                out['detected'] = [str(x).strip().lower() for x in det if str(x).strip()]
+                # Coconut is not an allergen (FDA, Jan 2025; Lowry, 12/3/2026).
+                # Drop it if the model lists it. A real tree nut stays.
+                out['detected'] = [x for x in (str(v).strip().lower() for v in det if str(v).strip())
+                                   if not _is_coconut_not_allergen(x)]
             return out
 
         def _clean_eyemark(e):
@@ -5679,10 +5687,15 @@ def _named_flavor_mismatches(ingredients: list, flavor_name: str) -> list:
     return out
 
 
-# Ingredients often mistaken for an allergen source: coconut for a tree nut
-# (removed from FDA's list, 2025), cocoa butter or coconut milk for milk.
+# Ingredients often mistaken for an allergen source. Coconut is not one of
+# them: FDA's food allergen guidance (Q&A, 5th ed., Jan 2025) removed it from
+# the tree-nut list, and Lowry (12/3/2026) ruled the proof must never flag
+# coconut, coconut milk powder, or coconut oil as a tree nut or allergen, and
+# must never require a Contains statement for it. Nutmeg, shea, water chestnut,
+# and butternut are still not tree nuts. Cocoa butter and coconut milk are not
+# milk.
 _ALLERGEN_LOOKALIKES = {
-    'tree nut': r'\b(?:coconut|nutmeg|shea|water\s+chestnut|butternut)\b',
+    'tree nut': r'\b(?:nutmeg|shea|water\s+chestnut|butternut)\b',
     'milk': r'\b(?:coconut\s+milk|cocoa\s+butter|lactic\s+acid|lactate|cream\s+of\s+tartar)\b',
     'wheat': r'\bbuckwheat\b',
     'egg': r'\beggplant\b',
@@ -5690,6 +5703,18 @@ _ALLERGEN_LOOKALIKES = {
 
 
 _ALLERGEN_LABEL = {'tree nut': 'Tree Nuts', 'peanut': 'Peanuts', 'egg': 'Eggs'}
+
+# Coconut, and the forms the labels actually print. Not a major allergen.
+# FDA food allergen guidance, Jan 2025; Lowry, 12/3/2026.
+_COCONUT_NOT_ALLERGEN = re.compile(
+    r'coconuts?(?:\s+(?:milk|oil|cream|flour|water))?(?:\s+powder)?')
+
+
+def _is_coconut_not_allergen(name: str) -> bool:
+    """True when the whole phrase is coconut or a coconut ingredient, not a
+    real tree nut that happens to share the letters."""
+    n = re.sub(r'\s+', ' ', (name or '').strip().lower())
+    return bool(n) and _COCONUT_NOT_ALLERGEN.fullmatch(n) is not None
 
 
 def _allergen_label(a: str) -> str:
@@ -5721,16 +5746,18 @@ def _allergen_profile(ingredients_raw: str, contains_statement) -> dict:
 def _check_declared_without_source(profile) -> list:
     """An allergen the Contains line declares that no ingredient accounts for.
     Run aa5b6042: Coconut Cream whey declares "Milk, Tree Nuts"; its only
-    candidate is Coconut Milk Powder, and coconut is not a tree nut (FDA food
-    allergen Q&A, 5th ed., 2025). A question, not a verdict: the statement may
-    have been read short, or the declaration may be wrong."""
+    candidate is Coconut Milk Powder. Coconut is not a tree nut (FDA food
+    allergen guidance, Jan 2025; Lowry, 12/3/2026), so that declaration has no
+    source. The warning is about the Contains line, not about coconut. A
+    question, not a verdict: the statement may have been read short, or the
+    declaration may be wrong."""
     if not profile:
         return []
     return [{'severity': 'warning', 'message': (
         f'The Contains line declares {_allergen_label(a)}, but no ingredient in the statement is a '
         f'{a} source. Confirm the declaration against the formula: either an ingredient is missing '
         'from the statement or the allergen is declared in error.'
-        + (' (Coconut is not a tree nut under FDA\'s 2025 allergen guidance.)'
+        + (' (Coconut is not a tree nut — FDA food allergen guidance, Jan 2025; Lowry, 12/3/2026.)'
            if a == 'tree nut' and any('coconut' in i for i in profile['items']) else ''))}
         for a in profile['unsourced']]
 
@@ -5740,9 +5767,10 @@ def _flag_allergen_consistency(results: list) -> None:
     differently on the Contains line -> a WARNING on each, naming the other
     file and the ingredient. Either the ingredient maps to an allergen one
     declares and the other does not, or one file declares an allergen that
-    only the shared ingredient could account for (run aa5b6042: Coconut Cream
-    whey declares Tree Nuts for Coconut Milk Powder; three beef files with the
-    same ingredient declare nothing). Which side is right is the question."""
+    only a look-alike shared ingredient could account for. Coconut never
+    qualifies: it is not a tree nut (FDA, Jan 2025; Lowry, 12/3/2026), so two
+    files that share coconut milk powder do not get an allergen warning for
+    it. Almond, cashew, and the other real tree nuts still do."""
     prof = []
     for res in results or []:
         snap = res.get('snapshot') or {}
@@ -5760,8 +5788,8 @@ def _flag_allergen_consistency(results: list) -> None:
                 cand = set(pa['items'][ing]) | set(pb['items'][ing])
                 # An allergen a file declares with no source is attributed to
                 # the shared ingredient only when that ingredient is a known
-                # look-alike for it (coconut for tree nuts) — not to every
-                # shared "Natural Flavors".
+                # look-alike (nutmeg for a tree nut, not coconut — Lowry,
+                # 12/3/2026) — not to every shared "Natural Flavors".
                 for p_ in (pa, pb):
                     cand |= {a for a in p_['unsourced']
                              if re.search(_ALLERGEN_LOOKALIKES.get(a, r'(?!)'), ing)}
@@ -6472,8 +6500,11 @@ _FALCPA_SYNONYMS = {
     'wheat': ('wheat',),
     'soy': ('soy',),
     'peanut': ('peanut',),
-    # Not coconut: FDA's food allergen guidance (Q&A, 5th ed., Jan 2025) no
-    # longer lists it as a tree nut.
+    # Not coconut, coconut milk, coconut milk powder, or coconut oil. FDA's
+    # food allergen guidance (Q&A, 5th ed., Jan 2025) removed coconut from the
+    # tree-nut list. Lowry, 12/3/2026: never flag those as a tree nut or
+    # allergen, and never require a Contains statement for them. Almond,
+    # cashew, and the other tree nuts still declare as tree nut.
     'tree nut': ('tree nut', 'almond', 'cashew', 'walnut', 'pecan', 'hazelnut', 'pistachio',
                  'macadamia'),
     'fish': ('fish',),
@@ -6496,7 +6527,8 @@ _ALLERGEN_SOURCE_TERMS = {
     'wheat':     r'\b(?:wheat|durum|semolina|spelt|farina|farro|einkorn|kamut|triticale)\b',
     'soy':       r'\b(?:soy|soya|soybeans?|edamame|tofu)\b',
     'peanut':    r'\b(?:peanuts?|groundnuts?)\b',
-    # Coconut is not a tree nut (FDA food allergen Q&A, 5th ed., 2025).
+    # Coconut, coconut milk powder, and coconut oil are not tree nuts
+    # (FDA food allergen guidance, Jan 2025; Lowry, 12/3/2026).
     'tree nut':  r'\b(?:almonds?|cashews?|walnuts?|pecans?|hazelnuts?|filberts?|pistachios?|'
                  r'macadamias?|brazil\s+nuts?|pine\s+nuts?|tree\s+nuts?)\b',
     'fish':      r'\b(?:fish|anchov(?:y|ies)|salmon|tuna|pollock|cod|tilapia|sardines?|mackerel)\b',
@@ -6792,6 +6824,7 @@ def _check_fda(ocr_text: str, fname: str, vision_allergens: dict = None) -> dict
         fname_tl))
     is_wheat_product    = bool(re.search(r'\bpancake\b|\bflour\b|\bbreading\b', fname.lower()))
     is_peanut_product   = bool(re.search(r'\bpeanut\b|\bpb\b', fname.lower()))
+    # Filename only, and not coconut (FDA, Jan 2025; Lowry, 12/3/2026).
     _TREE_NUTS = r'\balmond\b|\bcashew\b|\bwalnut\b|\bpecan\b|\bhazelnut\b|\bpistachio\b|\bmacadamia\b'
     is_tree_nut_product = bool(re.search(_TREE_NUTS, fname.lower()))
 

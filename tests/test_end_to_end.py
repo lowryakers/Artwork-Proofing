@@ -476,8 +476,10 @@ def _run():
                     needs_vision=True)
 
     # ── Cross-run allergen consistency, on the real reads of the whole set ──
-    # Run aa5b6042: Coconut Cream whey declares Tree Nuts for Coconut Milk
-    # Powder; the beef bottles carry the same ingredient and declare nothing.
+    # Lowry, 12/3/2026: coconut is not a tree nut. Coconut Cream may still
+    # warn that its own Contains line says Tree Nuts with no real source, but
+    # that warning must not name Coconut Milk Powder, and the beef bottles
+    # that share the ingredient and declare nothing must not be flagged for it.
     by_file = {r.get('filename'): r for r in clean_results}
     cc = next((n for n in by_file if 'Coconut_Cream' in n), None)
     beef = [n for n in by_file if n.startswith('PD_beef_bottle')]
@@ -486,12 +488,13 @@ def _run():
         pe._flag_allergen_consistency(cross)
         xw = {r['filename']: [i['message'] for i in (r.get('checks', {}).get('fda') or {}).get('issues', [])
                               if 'differs across this run' in i['message']] for r in cross}
-        S.check(f'cross-run: {cc} warned for Coconut Milk Powder / Tree Nuts against the beef files '
-                f'(got {xw.get(cc)})',
-                any('Coconut Milk Powder' in m and 'Tree Nuts' in m and any(b in m for b in beef)
-                    for m in xw.get(cc, [])), needs_vision=True)
-        S.check(f'cross-run: each beef file warned the other way (got {[(b, len(xw.get(b, []))) for b in beef]})',
-                all(any(cc in m for m in xw.get(b, [])) for b in beef), needs_vision=True)
+        named = [m for m in xw.get(cc, []) if 'Coconut Milk Powder' in m]
+        S.check(f'cross-run: {cc} does not flag Coconut Milk Powder as a tree nut '
+                f'(got {xw.get(cc)})', not named, needs_vision=True)
+        S.check(f'cross-run: beef files are not warned over coconut '
+                f'(got {[(b, xw.get(b, [])) for b in beef]})',
+                all(not any('Coconut' in m or cc in m for m in xw.get(b, [])) for b in beef),
+                needs_vision=True)
         print('[cross-run] ' + '; '.join(f'{n}: {m[:110]}' for n, ms in xw.items() for m in ms))
 
     # ── Score: defects ──────────────────────────────────────────────────────
