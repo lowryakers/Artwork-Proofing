@@ -56,7 +56,8 @@ def _run():
     out = pe._check_contains_vs_approved('Milk, Wheat', APPROVED)
     check('a complete Contains line raises nothing', out == [])
 
-    # Full-page vision invented Wheat on the buttermilk pouch (CI 47187434377).
+    # Full-page vision invented Wheat on the buttermilk pouch
+    # (CI 47187434377 and 47185969092).
     # The crop of the panel is the read of that line; it wins when it returns one.
     stmt, src = pe._settle_contains_statement('MILK, WHEAT', 'Milk')
     check('a crop read of "Milk" replaces a full-page "MILK, WHEAT"',
