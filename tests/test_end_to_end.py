@@ -192,9 +192,13 @@ def _install_engine_stubs(pe):
     """Approved panel per run (thread-local), no prior history, and memoised
     vision calls keyed by the source PDF."""
     local = threading.local()
-    pe._fetch_approved_panel = lambda gtin=None, sku=None: getattr(local, 'approved', (None, 'not_found'))
-    pe._fetch_prior_panel_version = lambda gtin=None, sku=None: None
-    pe._fetch_prior_snapshot = lambda gtin=None, sku=None: None
+    # file_to_readydoc is passed by _proof_single. The stub still returns the
+    # scenario's approved panel (or None for prior history); it does not call
+    # ReadyDoc either way.
+    pe._fetch_approved_panel = lambda gtin=None, sku=None, file_to_readydoc=True, **kwargs: getattr(
+        local, 'approved', (None, 'not_found'))
+    pe._fetch_prior_panel_version = lambda gtin=None, sku=None, file_to_readydoc=True, **kwargs: None
+    pe._fetch_prior_snapshot = lambda gtin=None, sku=None, file_to_readydoc=True, **kwargs: None
 
     cache, locks, glock = {}, {}, threading.Lock()
 

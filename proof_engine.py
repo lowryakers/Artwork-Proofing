@@ -155,9 +155,15 @@ def _file_severity(crit, warns, suspect, review, infos, checks_skipped) -> str:
 _jobs: dict = {}
 _jobs_lock = threading.Lock()
 
+# Shown on the job, the result page, and the API whenever a job did not file.
+# Exact wording — a check-only result must not be readable as a filed one.
+READYDOC_CHECK_ONLY_LABEL = 'Not filed to ReadyDoc (check only)'
 
-def create_job(filenames: list, brand_config: dict = None) -> str:
+
+def create_job(filenames: list, brand_config: dict = None, file_to_readydoc: bool = True) -> str:
     job_id = str(uuid.uuid4())[:8]
+    # Default True: today's behavior, file the finished job into ReadyDoc.
+    file_to_readydoc = bool(file_to_readydoc)
     with _jobs_lock:
         _jobs[job_id] = {
             'id': job_id,
@@ -172,6 +178,8 @@ def create_job(filenames: list, brand_config: dict = None) -> str:
             'dismissals': {},
             'confirmations': {},
             'brand_config': brand_config or {},
+            'file_to_readydoc': file_to_readydoc,
+            'readydoc_filing': None if file_to_readydoc else READYDOC_CHECK_ONLY_LABEL,
         }
     return job_id
 
@@ -338,6 +346,41 @@ load_jobs_from_disk()
 _BATCH_WORKERS = 4
 
 
+def _public_check_state(result: str) -> str:
+    """Words a person reads on a downloaded result. A check that did not run
+    says 'not checked' — never 'pass'."""
+    if result == 'not_run':
+        return 'not checked'
+    if result == 'not_applicable':
+        return 'not applicable'
+    return result
+
+
+def _measured_values(c: dict) -> dict:
+    """Scalar and small structured values the check actually recorded.
+
+    Issues, notes, and label-copy rows are findings, not measurements, and
+    long blobs (OCR) are left out so the download stays a result, not a dump.
+    """
+    skip = {'issues', 'notes', 'label_copy', 'status', 'skipped', 'path'}
+    out = {}
+    for k, v in (c or {}).items():
+        if k in skip or str(k).startswith('_'):
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            if isinstance(v, str) and len(v) > 500:
+                continue
+            out[k] = v
+        elif isinstance(v, (list, dict)):
+            try:
+                blob = json.dumps(v, default=str)
+            except Exception:
+                continue
+            if len(blob) <= 4000:
+                out[k] = v
+    return out
+
+
 def _check_result(c: dict) -> str:
     """One word for a check block, for the tracker: fail / warn / review /
     not_run / not_applicable / pass. Never 'pass' for a check that did not run."""
@@ -370,32 +413,55 @@ def run_summary(job: dict) -> dict:
         base = {'sku': sku, 'gtin': gtins[0] if len(set(gtins)) == 1 else None, 'file': r.get('filename'),
                 'live_text': (r.get('live_text') or {}).get('mode', 'none')}
         if r.get('error'):
-            rows.append(dict(base, check=None, element=None, result='error', path=None,
+            rows.append(dict(base, check=None, element=None, result='error', state='error', path=None,
                              findings=[str(r['error'])[:300]]))
             continue
         paths = r.get('check_paths') or {}
         for k, c in (r.get('checks') or {}).items():
             if not isinstance(c, dict):
                 continue
-            rows.append(dict(base, check=k, element=None, result=_check_result(c),
+            result = _check_result(c)
+            rows.append(dict(base, check=k, element=None, result=result,
+                             state=_public_check_state(result),
+                             measured=_measured_values(c),
                              path=paths.get(k, c.get('path')), panel_version=c.get('panel_version'),
                              panel_source=c.get('panel_source'),
                              findings=[f'{i.get("severity")}: {i.get("message")}' for i in (c.get('issues') or [])
                                        if i.get('severity') in ('critical', 'warning', 'suspect', 'review')]))
             for e in c.get('label_copy') or []:
-                rows.append(dict(base, check=k, element=e['element'], result=e['result'], path=e['path'],
+                rows.append(dict(base, check=k, element=e['element'], result=e['result'],
+                                 state=_public_check_state(e['result']) if e['result'] in ('not_run', 'not_applicable') else e['result'],
+                                 path=e['path'],
                                  panel_version=c.get('panel_version'), panel_source=c.get('panel_source'),
                                  findings=[e.get('detail')] if e.get('detail') else []))
+    filed = bool(job.get('file_to_readydoc', True))
     return {'job_id': job.get('id'), 'created': job.get('created'), 'files': len(job.get('results') or []),
+            'file_to_readydoc': filed,
+            'readydoc_filing': None if filed else READYDOC_CHECK_ONLY_LABEL,
             'rows': rows}
 
 
 def _process_job(job_id: str, pdf_paths: list, gtin_rows: list, work_dir: str,
                  brand_config: dict = None, spec_rows: list = None):
     _update_job(job_id, status='running')
+    _job0 = get_job(job_id) or {}
+    # Missing flag (jobs saved before the switch) keeps today's behavior: file.
+    _file_to_readydoc = bool(_job0.get('file_to_readydoc', True))
+    _rd_token = None
+    if not _file_to_readydoc:
+        # Before any check thread or the publish thread exists. suppress_job
+        # is what the background filer reads; the context var is what the
+        # file workers inherit, so panel/snapshot GETs never leave the process.
+        try:
+            import readydoc
+            readydoc.suppress_job(job_id)
+            _rd_token = readydoc.set_calls_allowed(False)
+        except Exception as exc:
+            print(f'[readydoc] check-only gate not installed: {exc}')
     # Log the panel-lookup endpoint (or "not configured") once for the whole
     # run, token redacted — a GTIN/SKU key mismatch or a wrong base URL is
-    # otherwise invisible in the per-SKU noise.
+    # otherwise invisible in the per-SKU noise. Check-only logs that it will
+    # not call, and does not call.
     try:
         import readydoc
         readydoc.log_panel_endpoint_once()
@@ -417,9 +483,20 @@ def _process_job(job_id: str, pdf_paths: list, gtin_rows: list, work_dir: str,
 
     def _proof_one(i, pdf_path):
         fname = os.path.basename(pdf_path)
+        # The pool thread does not inherit the job thread's context, so the
+        # check-only ban has to be installed here too. Every ReadyDoc call
+        # this file makes — lookups, a retry, a direct _post — hits it.
+        _worker_token = None
+        if not _file_to_readydoc:
+            try:
+                import readydoc
+                _worker_token = readydoc.set_calls_allowed(False)
+            except Exception as exc:
+                print(f'[readydoc] check-only gate not installed for {fname}: {exc}')
         try:
             res = _proof_single(pdf_path, gtin_rows, work_dir, brand_config=brand_config,
-                                spec_rows=spec_rows, live_pdf=_pairs.get(pdf_path))
+                                spec_rows=spec_rows, live_pdf=_pairs.get(pdf_path),
+                                file_to_readydoc=_file_to_readydoc)
             if pdf_path in _unpaired:
                 res.setdefault('live_text', {})['unpaired'] = (
                     'named as a live-text companion, but no print file of that name was uploaded; '
@@ -440,6 +517,12 @@ def _process_job(job_id: str, pdf_paths: list, gtin_rows: list, work_dir: str,
             _done['n'] += 1
             _update_job(job_id, current_file=fname,
                         progress=int(_done['n'] / max(1, total) * 90))
+        if _worker_token is not None:
+            try:
+                import readydoc
+                readydoc.reset_calls_allowed(_worker_token)
+            except Exception:
+                pass
 
     try:
         workers = min(_BATCH_WORKERS, max(1, total))
@@ -467,6 +550,8 @@ def _process_job(job_id: str, pdf_paths: list, gtin_rows: list, work_dir: str,
         # File the results into ReadyDoc's artwork history. Off unless
         # READYDOC_URL/READYDOC_TOKEN are set, and asynchronous either way — a
         # ReadyDoc outage must not fail a proofing run that already succeeded.
+        # Check-only: publish_job_async returns without starting the thread
+        # and without a request. The checks above already ran.
         try:
             from readydoc import publish_job_async
             publish_job_async(job_id, results)
@@ -474,6 +559,13 @@ def _process_job(job_id: str, pdf_paths: list, gtin_rows: list, work_dir: str,
             print(f'[readydoc] publish skipped: {exc}')
     except Exception as exc:
         _update_job(job_id, status='error', error=str(exc), progress=0)
+    finally:
+        if _rd_token is not None:
+            try:
+                import readydoc
+                readydoc.reset_calls_allowed(_rd_token)
+            except Exception:
+                pass
 
     _save_job_to_disk(job_id)
 
@@ -2136,6 +2228,24 @@ def _read_near_panel(img_path: str, bbox, prompt: str, accept, max_tokens: int =
         return None
 
 
+def _settle_contains_statement(full_page, crop):
+    """Which Contains line to trust.
+
+    The full-page pass both misses this line (run 37975487968, the buttermilk
+    pouch) and invents allergens on it (CI 47187434377 and 47185969092: the
+    same pouch's line is "Milk", the ingredient statement has no wheat, and
+    the full-page read added Wheat). The crop of the panel is the reader for
+    that line. Use it when it returns a statement; otherwise keep the
+    full-page text.
+    Returns (statement or None, source 'crop'/'vision'/None).
+    """
+    if crop:
+        return crop, 'crop'
+    if full_page:
+        return full_page, 'vision'
+    return None, None
+
+
 def _read_contains_crop(img_path: str, bbox):
     """The FALCPA "Contains:" line, re-read from a crop around the Nutrition
     Facts panel. The full-page vision pass misses it on small, upside-down back
@@ -2333,7 +2443,8 @@ def _check_paths(checks: dict, live: dict) -> dict:
 
 
 def _proof_single(pdf_path: str, gtin_rows: list, work_dir: str,
-                  brand_config: dict = None, spec_rows: list = None, live_pdf: str = None) -> dict:
+                  brand_config: dict = None, spec_rows: list = None, live_pdf: str = None,
+                  file_to_readydoc: bool = True) -> dict:
     brand_config = brand_config or {}
     fname = os.path.basename(pdf_path)
     # Live text first: the print file's own text layer, or a paired companion.
@@ -2563,11 +2674,13 @@ def _proof_single(pdf_path: str, gtin_rows: list, work_dir: str,
     # same as fill weight above.
     _gtin_lookup = barcode_gtins[0] if (barcode_gtins and len(set(barcode_gtins)) == 1) else None
     _sku_lookup = matched_spec.get('sku') if matched_spec else None
-    _approved_panel, _panel_fetch_reason = _fetch_approved_panel(_gtin_lookup, _sku_lookup)
+    _approved_panel, _panel_fetch_reason = _fetch_approved_panel(
+        _gtin_lookup, _sku_lookup, file_to_readydoc=file_to_readydoc)
     # Is the master fill weight for the approved formula? Withheld if not.
     _formula_prov = _formula_provenance(matched_spec, _approved_panel) if matched_spec else None
     _fill_for_netwt = None if (_formula_prov or {}).get('state') == 'mismatch' else _fill_weight
-    _prior_panel_version = _fetch_prior_panel_version(_gtin_lookup, _sku_lookup)
+    _prior_panel_version = _fetch_prior_panel_version(
+        _gtin_lookup, _sku_lookup, file_to_readydoc=file_to_readydoc)
 
     ocr_claude = ''
     vision_nutrition = None
@@ -2633,12 +2746,19 @@ def _proof_single(pdf_path: str, gtin_rows: list, work_dir: str,
         vision_nutrition['front_callout'] = {
             r['field']: r['value'] for r in map(_parse_ring, _front_read.get('rings') or [])
             if r['kind'] == 'nutrient'}
-        # No Contains line from the full-page pass, and an approved record that
-        # declares allergens to check it against: re-read it from a crop.
-        if not (vision_allergens or {}).get('contains_statement') and _approved_allergens(_approved_panel):
-            _cs = _read_contains_crop(img_path, vision_nfp_bbox)
-            if _cs:
-                vision_allergens = dict(vision_allergens or {}, contains_statement=_cs, contains_source='crop')
+        # The Contains line is read from a crop of the panel whenever that
+        # crop returns one. The full-page pass is only the fallback: it misses
+        # the line on this pouch and, on other runs of the same file, adds
+        # Wheat to a line that says Milk.
+        _page_cs = (vision_allergens or {}).get('contains_statement')
+        if vision_nfp_bbox and (_page_cs or _approved_allergens(_approved_panel)):
+            _crop_cs = _read_contains_crop(img_path, vision_nfp_bbox)
+            _cs, _cs_src = _settle_contains_statement(_page_cs, _crop_cs)
+            if _cs and _cs_src == 'crop':
+                vision_allergens = dict(vision_allergens or {}, contains_statement=_cs,
+                                        contains_source='crop')
+                if _page_cs and _page_cs.strip().lower() != _cs.strip().lower():
+                    print(f'[contains] {fname} full-page {_page_cs!r} replaced by crop {_cs!r}')
         _vision_diag = 'vision: {} | front={} nfp={} allergens={} eyemark={} panel={} bbox={} nfp_crop={}'.format(
             _vision.get('status', '?'),
             _vision.get('front_callout', {}),
@@ -2794,7 +2914,8 @@ def _proof_single(pdf_path: str, gtin_rows: list, work_dir: str,
     if not _snapshot['dshea_disclaimer'] and vision_nfp_bbox:
         _snapshot['dshea_disclaimer'] = bool(_read_disclaimer_crop(img_path, vision_nfp_bbox))
     print(f'[dshea] {fname} disclaimer {"present" if _snapshot["dshea_disclaimer"] else "not found"}')
-    _prior_snapshot = _fetch_prior_snapshot(_gtin_lookup, _sku_lookup)
+    _prior_snapshot = _fetch_prior_snapshot(
+        _gtin_lookup, _sku_lookup, file_to_readydoc=file_to_readydoc)
 
     # Approved-nutrition-panel comparison (the outside-the-artwork source of
     # truth): combine the isolated NFP-crop read (the full FDA field set) with
@@ -5122,6 +5243,7 @@ def _check_approved_panel(artwork_panel: dict, front_artwork: dict, ingredients_
         # failed. This is not evidence the panel is missing — it means nothing
         # was learned either way — so it gets its own status and points at ops.
         _reason_msg = {
+            'check_only': 'this job is check-only and did not contact ReadyDoc',
             'disabled': 'the ReadyDoc panel integration is not configured on this service '
                         '(READYDOC_URL / READYDOC_TOKEN unset)',
             'unauthorized': 'ReadyDoc rejected the request (401/403 — token rejected). '
@@ -5284,10 +5406,17 @@ def _find_prior_snapshot(gtin=None, sku=None, exclude_job_id=None) -> dict:
     return None
 
 
-def _fetch_prior_snapshot(gtin=None, sku=None) -> dict:
+def _fetch_prior_snapshot(gtin=None, sku=None, file_to_readydoc: bool = True) -> dict:
     """Prior label snapshot for revision comparison. Prefers ReadyDoc (the QA
     team's canonical artwork history); falls back to the local job store. Never
-    raises — a missing prior version just means the comparison is skipped."""
+    raises — a missing prior version just means the comparison is skipped.
+
+    Check-only does not call ReadyDoc. Local history is still used so a
+    revision comparison can run on what this service already stored; that
+    read is not a ReadyDoc request.
+    """
+    if not file_to_readydoc:
+        return _find_prior_snapshot(gtin, sku)
     try:
         import readydoc
         snap = readydoc.fetch_prior_snapshot(gtin, sku)
@@ -5298,7 +5427,7 @@ def _fetch_prior_snapshot(gtin=None, sku=None) -> dict:
     return _find_prior_snapshot(gtin, sku)
 
 
-def _fetch_approved_panel(gtin=None, sku=None):
+def _fetch_approved_panel(gtin=None, sku=None, file_to_readydoc: bool = True):
     """The nutrition panel of record from ReadyDoc's Products -> Nutrition
     panels tab. Returns (data, reason) — see readydoc.fetch_approved_panel for
     the reason codes ('ok'/'disabled'/'not_found'/'unauthorized'/
@@ -5306,7 +5435,10 @@ def _fetch_approved_panel(gtin=None, sku=None):
     genuinely unfiled panel (PANEL_MISSING) apart from a configuration or
     connectivity failure (PANEL_UNAVAILABLE). Never raises — an import failure
     here degrades to ('network'-flavored) unavailability, same fail-soft
-    contract as every other ReadyDoc call."""
+    contract as every other ReadyDoc call. Check-only returns check_only
+    without a request — the panel check then reports not verified, never pass."""
+    if not file_to_readydoc:
+        return None, 'check_only'
     try:
         import readydoc
         return readydoc.fetch_approved_panel(gtin, sku)
@@ -5315,9 +5447,11 @@ def _fetch_approved_panel(gtin=None, sku=None):
         return None, 'network'
 
 
-def _fetch_prior_panel_version(gtin=None, sku=None):
+def _fetch_prior_panel_version(gtin=None, sku=None, file_to_readydoc: bool = True):
     """The panel version this SKU was last proofed against, or None. Feeds
-    PANEL_SUPERSEDED. Never raises."""
+    PANEL_SUPERSEDED. Never raises. Check-only does not call ReadyDoc."""
+    if not file_to_readydoc:
+        return None
     try:
         import readydoc
         return readydoc.fetch_prior_panel_version(gtin, sku)
@@ -8368,6 +8502,9 @@ def _build_summary(results: list) -> dict:
         panel_feed_status = {'ok': False, 'level': 'disabled', 'message': (
             'ReadyDoc panel integration NOT CONFIGURED — READYDOC_URL / READYDOC_TOKEN unset '
             'on this service. 0 lookups attempted.')}
+    elif _reason_counts.get('check_only') == _n_lookups:
+        panel_feed_status = {'ok': True, 'level': 'check_only', 'message': (
+            'Check only — ReadyDoc was not contacted. No panel lookup and no version filed.')}
     else:
         _attempted = _n_lookups - _n_disabled
         _reason_label = {
@@ -8380,6 +8517,7 @@ def _build_summary(results: list) -> dict:
             'unauthorized': 'HTTP 401 (token rejected)',
             'server_error': 'a server error',
             'network': 'a network/timeout failure',
+            'check_only': 'check-only (ReadyDoc was not contacted)',
         }
         # The one non-'ok'/'disabled' reason, if it accounts for every attempt
         # — that uniformity is what marks this a configuration problem rather

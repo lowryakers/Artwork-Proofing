@@ -72,6 +72,12 @@
     </a>
   </div>
 </div>
+{% if job.get('file_to_readydoc', true) == false %}
+<div class="alert alert-secondary border d-flex align-items-center gap-2 mb-4" id="checkOnlyBanner" role="status">
+  <i class="bi bi-eye fs-5"></i>
+  <span><strong>Not filed to ReadyDoc (check only)</strong> Every check ran. Nothing was written to ReadyDoc.</span>
+</div>
+{% endif %}
 
 <!-- Summary cards -->
 <div class="row g-3 mb-4">
@@ -1360,7 +1366,13 @@ function buildReport(job) {
       <a href="/summary/${job.id}.json" class="btn btn-outline-secondary btn-sm" title="SKU, check, result, path used — for the tracker"><i class="bi bi-filetype-json me-1"></i>Summary JSON</a>
       <a href="/" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>New Proof</a>
     </div>
-  </div>`;
+  </div>` + (job.file_to_readydoc === false
+    ? `<div class="alert alert-secondary border d-flex align-items-center gap-2 mb-4" id="checkOnlyBanner" role="status">
+        <i class="bi bi-eye fs-5"></i>
+        <span><strong>${esc(job.readydoc_filing || 'Not filed to ReadyDoc (check only)')}</strong>
+        Every check ran. Nothing was written to ReadyDoc.</span>
+      </div>`
+    : '');
 
   let body;
   if (results.length > 1) {

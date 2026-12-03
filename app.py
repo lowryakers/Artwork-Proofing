@@ -629,14 +629,55 @@ def specs_page():
     return redirect(url_for('gtin_page'))
 
 
-@app.route('/upload', methods=['POST'])
-def upload():
+_FILE_FALSE = {'0', 'false', 'no', 'off', 'n'}
+_FILE_TRUE = {'1', 'true', 'yes', 'on', 'y'}
+
+
+def _coerce_file_to_readydoc(raw, present: bool) -> bool:
+    """Default is file (True), which is today's behavior.
+
+    Accepted false values: false / 0 / no / off, and JSON false.
+    Anything absent stays True so an old client keeps filing.
+    """
+    if not present or raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in _FILE_FALSE:
+        return False
+    if s in _FILE_TRUE or s == '':
+        return True
+    return True
+
+
+def _request_file_to_readydoc() -> bool:
+    """Form field, JSON body, or query. First one that carries the key wins."""
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        if isinstance(body, dict) and 'file_to_readydoc' in body:
+            return _coerce_file_to_readydoc(body.get('file_to_readydoc'), True)
+    if 'file_to_readydoc' in request.form:
+        return _coerce_file_to_readydoc(request.form.get('file_to_readydoc'), True)
+    if 'file_to_readydoc' in request.args:
+        return _coerce_file_to_readydoc(request.args.get('file_to_readydoc'), True)
+    return True
+
+
+def _launch_prodough_job(file_to_readydoc: bool):
+    """Save the uploaded artwork and start a ProDough proof.
+
+    Returns (job_id or None, list of (category, message)). job_id is None when
+    the run must not start. Callers flash the messages (the form) or return
+    them as JSON (the API).
+    """
+    notes = []
     artwork_files = request.files.getlist('artwork')
     gtin_file     = request.files.get('gtin_list')
 
     if not artwork_files or all(f.filename == '' for f in artwork_files):
-        flash('Please select at least one artwork file.', 'danger')
-        return redirect(url_for('prodough_proof'))
+        notes.append(('danger', 'Please select at least one artwork file.'))
+        return None, notes
 
     # GTIN data: uploaded file takes priority; fall back to synced Google Sheet
     gtin_rows = []
@@ -648,20 +689,20 @@ def upload():
                 _save_gtin_store(gtin_rows, gtin_file.filename)
                 _used_upload = True
             else:
-                flash('The uploaded GTIN file appears empty — falling back to synced sheet data.', 'warning')
+                notes.append(('warning', 'The uploaded GTIN file appears empty — falling back to synced sheet data.'))
         except Exception as exc:
-            flash(f'Could not read the uploaded GTIN file ({exc}) — falling back to synced sheet data.', 'warning')
+            notes.append(('warning', f'Could not read the uploaded GTIN file ({exc}) — falling back to synced sheet data.'))
 
     if not gtin_rows:
         gtin_rows = _get_sheet_gtin_rows()  # use cache; background-refresh below
         if not gtin_rows and _sheet_cache.get('last_error'):
-            flash(f'Master list fetch failed: {_sheet_cache["last_error"]}', 'danger')
+            notes.append(('danger', f'Master list fetch failed: {_sheet_cache["last_error"]}'))
 
     _blocker = _master_list_blocker(gtin_rows, _used_upload)
     if _blocker:
         print('[master] ' + _blocker)
-        flash(_blocker, 'danger')
-        return redirect(url_for('prodough_proof'))
+        notes.append(('danger', _blocker))
+        return None, notes
 
     # Kick off a background sheet refresh so the *next* proof run has fresh data
     # without blocking this one on a network round-trip.
@@ -670,11 +711,9 @@ def upload():
         _t.Thread(target=_get_sheet_gtin_rows, kwargs={'force': True}, daemon=True).start()
 
     if not gtin_rows:
-        flash(
+        notes.append(('warning',
             'No SKU data available. Connect your Master SKU Sheet on the SKU Master page '
-            'so the barcode and spec checks have a master list to match against.',
-            'warning',
-        )
+            'so the barcode and spec checks have a master list to match against.'))
 
     wind_direction = request.form.get('wind_direction', '').strip()
     proof_type     = request.form.get('proof_type', 'press').strip()
@@ -687,7 +726,8 @@ def upload():
     spec_rows = gtin_rows  # unified sheet — same rows serve both checks
 
     job_id  = proof_engine.create_job([f.filename for f in artwork_files if f.filename],
-                                      brand_config=prodough_config)
+                                      brand_config=prodough_config,
+                                      file_to_readydoc=file_to_readydoc)
     if not _used_upload:
         _log_master_source_once(gtin_rows)
     proof_engine._update_job(job_id, master_feed=_master_feed_status(gtin_rows, _used_upload))
@@ -708,14 +748,52 @@ def upload():
         saved.append(dest)
 
     if skipped:
-        flash(f'Skipped unsupported file(s): {", ".join(skipped)}', 'warning')
+        notes.append(('warning', f'Skipped unsupported file(s): {", ".join(skipped)}'))
     if not saved:
-        flash('No supported artwork files were uploaded.', 'danger')
-        return redirect(url_for('prodough_proof'))
+        notes.append(('danger', 'No supported artwork files were uploaded.'))
+        return None, notes
 
     proof_engine.start_job(job_id, saved, gtin_rows, job_dir, brand_config=prodough_config,
                            spec_rows=spec_rows)
+    return job_id, notes
+
+
+@app.route('/upload', methods=['POST'])
+def upload():
+    job_id, notes = _launch_prodough_job(_request_file_to_readydoc())
+    for category, msg in notes:
+        flash(msg, category)
+    if not job_id:
+        return redirect(url_for('prodough_proof'))
     return redirect(url_for('result', job_id=job_id))
+
+
+@app.route('/api/proof', methods=['POST'])
+def api_proof():
+    """Submit a proof job. Multipart field `artwork` is one or more PDFs.
+
+    `file_to_readydoc` defaults to true (file into ReadyDoc, as today).
+    false runs every check and makes no ReadyDoc call. The same field is
+    accepted on the /upload form and as a query parameter.
+    """
+    file_to_readydoc = _request_file_to_readydoc()
+    job_id, notes = _launch_prodough_job(file_to_readydoc)
+    if not job_id:
+        return jsonify({
+            'error': notes[-1][1] if notes else 'could not start job',
+            'messages': [{'level': c, 'message': m} for c, m in notes],
+        }), 400
+    job = proof_engine.get_job(job_id) or {}
+    return jsonify({
+        'job_id': job_id,
+        'file_to_readydoc': bool(job.get('file_to_readydoc', True)),
+        'readydoc_filing': job.get('readydoc_filing'),
+        'status_url': url_for('api_status', job_id=job_id),
+        'result_url': url_for('api_result', job_id=job_id),
+        'summary_url': url_for('summary_json', job_id=job_id),
+        'report_url': url_for('result', job_id=job_id),
+        'messages': [{'level': c, 'message': m} for c, m in notes],
+    }), 202
 
 
 @app.route('/brand/upload', methods=['POST'])
@@ -755,7 +833,8 @@ def brand_upload():
     spec_rows = gtin_rows  # unified sheet — same rows serve both checks
 
     job_id  = proof_engine.create_job([f.filename for f in artwork_files if f.filename],
-                                      brand_config=brand_config)
+                                      brand_config=brand_config,
+                                      file_to_readydoc=_request_file_to_readydoc())
     proof_engine._update_job(job_id, master_feed=_master_feed_status(gtin_rows, from_upload=True))
     job_dir = os.path.join(UPLOAD_DIR, job_id)
     os.makedirs(job_dir, exist_ok=True)
@@ -883,11 +962,14 @@ def api_status(job_id):
     job = proof_engine.get_job(job_id)
     if not job:
         return jsonify({'error': 'not found'}), 404
+    filed = bool(job.get('file_to_readydoc', True))
     return jsonify({
         'status':       job['status'],
         'progress':     job['progress'],
         'current_file': job['current_file'],
         'error':        job['error'],
+        'file_to_readydoc': filed,
+        'readydoc_filing': None if filed else proof_engine.READYDOC_CHECK_ONLY_LABEL,
     })
 
 
@@ -896,7 +978,11 @@ def api_result(job_id):
     job = proof_engine.get_job(job_id)
     if not job:
         return jsonify({'error': 'not found'}), 404
-    return jsonify(job)
+    payload = dict(job)
+    filed = bool(job.get('file_to_readydoc', True))
+    payload['file_to_readydoc'] = filed
+    payload['readydoc_filing'] = None if filed else proof_engine.READYDOC_CHECK_ONLY_LABEL
+    return jsonify(payload)
 
 
 @app.route('/api/gtin-sheet', methods=['POST'])

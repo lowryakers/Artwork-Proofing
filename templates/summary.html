@@ -36,6 +36,9 @@
     <h4 class="mb-0 fw-bold"><i class="bi bi-clipboard2-check me-2"></i>Full Proof Summary</h4>
     <div class="text-muted small">
       Job {{ job_id }} &bull; {{ job.created[:19].replace('T',' ') }} &bull; {{ results | length }} file{{ 's' if results | length != 1 }}
+      {% if job.get('file_to_readydoc', true) == false %}
+      &bull; <span class="fw-semibold">Not filed to ReadyDoc (check only)</span>
+      {% endif %}
       {% if confirmed_count > 0 %}
       &bull; <span class="text-success fw-semibold">{{ confirmed_count }} confirmed</span>
       {% endif %}
